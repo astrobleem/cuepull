@@ -33,6 +33,11 @@ ISO data volume automatically. Unknown/audio-only images and ambiguous volumes
 receive a useful error. Dropping a matching BIN+CUE pair makes one extraction.
 Spaces and Unicode in image paths are supported.
 
+If a CUE has one data track, CuePull selects it automatically and skips audio.
+If it has several data tracks, the desktop app shows a data-track picker before
+creating any output. Choose a track to continue automatically, or click **Cancel**.
+An audio-only CUE contains no files that CuePull can extract.
+
 You can also double-click **CuePull.exe**, drop an image into its window or
 click **Browse**, adjust the output folder if desired, then click **Extract**.
 In-window drops select the image; they do not start extraction on their own.

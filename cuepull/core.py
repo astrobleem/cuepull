@@ -417,6 +417,20 @@ class AmbiguousImageError(CuePullError):
         super().__init__(f"Several valid volumes found: {details}. Select --layout and --start-sector.")
 
 
+def data_track_label(track):
+    return f"Track {track.number:02} - {track.mode}, {track.sectors:,} sectors, {track.image.name}"
+
+
+class TrackSelectionError(CuePullError):
+    """Several CUE data tracks require an explicit choice before extraction."""
+
+    def __init__(self, tracks):
+        self.choices = tuple((track.number, data_track_label(track)) for track in tracks)
+        details = "; ".join(label for _, label in self.choices)
+        super().__init__(f"Several data tracks found: {details}. "
+                         f"Select one with --track NUMBER (for example, --track {self.choices[0][0]}).")
+
+
 class Disc:
     def __init__(self, cue: Path, track_number=None, images=None, namespace="auto",
                  layout=None, start_sector=None, scan_mib=64, _tracks=None):
@@ -428,14 +442,19 @@ class Disc:
         if not self.inferred and (layout is not None or start_sector is not None):
             raise CuePullError("Layout/start overrides apply only to BIN/ISO recovery")
         data_tracks = [t for t in self.tracks if t.mode != "AUDIO"]
+        if not data_tracks:
+            raise CuePullError("This CUE has only audio tracks. "
+                               "CuePull extracts files from data tracks, not audio.")
         if track_number is None:
-            if len(data_tracks) != 1:
-                raise CuePullError("Select one data track using --track NUMBER")
+            if len(data_tracks) > 1:
+                raise TrackSelectionError(data_tracks)
             self.track = data_tracks[0]
         else:
             matching = [t for t in data_tracks if t.number == track_number]
             if not matching:
-                raise CuePullError("Selected track is absent or is audio")
+                details = "; ".join(data_track_label(t) for t in data_tracks)
+                raise CuePullError(f"Selected track {track_number} is absent or is audio. "
+                                   f"Available data tracks: {details}.")
             self.track = matching[0]
         self.stream = SectorStream(self.track)
         self.iso = pycdlib.PyCdlib()

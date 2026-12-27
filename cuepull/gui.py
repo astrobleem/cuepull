@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-from .core import AmbiguousImageError, Disc, ExtractionCancelled, extract
+from .core import AmbiguousImageError, Disc, ExtractionCancelled, TrackSelectionError, extract
 from .drop import attach_drop, select_drop, suggested_output
 
 
@@ -53,6 +53,16 @@ class App:
         self.image_entry, self.image_button = row("Image", self.image, self.select_image)
         self.output_entry, self.output_button = row("Output folder", self.destination, self.select_folder)
         self.controls = [self.image_entry, self.image_button, self.output_entry, self.output_button]
+        # The track picker is hidden for ordinary single-data-track discs.
+        self.track_choices = {}
+        self.track_choice = tk.StringVar()
+        self.track_panel = ttk.Frame(panel)
+        ttk.Label(self.track_panel, text="Data track").pack(side="left", padx=(0, 9))
+        self.track_combo = ttk.Combobox(self.track_panel, textvariable=self.track_choice,
+                                        state="readonly")
+        self.track_combo.pack(side="left", fill="x", expand=True)
+        self.track_combo.bind("<<ComboboxSelected>>", self.continue_with_track)
+        self.image.trace_add("write", self.clear_track_choices)
         self.progress = ttk.Progressbar(panel, maximum=100)
         self.progress.pack(fill="x", pady=(4, 12))
         ttk.Label(panel, textvariable=self.status, wraplength=650).pack(anchor="w")
@@ -68,12 +78,41 @@ class App:
         root.bind("<Alt-i>", lambda _: self.select_image())
         root.bind("<Alt-o>", lambda _: self.select_folder())
         root.bind("<Alt-e>", lambda _: self.start())
-        root.bind("<Escape>", lambda _: self.cancel() if self.busy else None)
+        root.bind("<Escape>", lambda _: self.cancel() if self.busy or self.result_kind == "choose_track" else None)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.bridge = attach_drop(root, self.accept_drop)
         root.after(100, self.drain)
         if dropped:
             root.after(150, lambda: self.accept_drop(dropped, auto=True))
+
+    def clear_track_choices(self, *_):
+        was_choosing = self.result_kind == "choose_track"
+        self.track_choices.clear()
+        self.track_choice.set("")
+        self.track_combo.configure(values=(), state="readonly")
+        self.track_panel.pack_forget()
+        self.root.minsize(600, 420)
+        if was_choosing:
+            self.result_kind = "ready"
+            self.status.set("Ready to extract")
+            self.detail.set("Choose an image and click Extract.")
+            self.cancel_button.configure(state="disabled")
+
+    def show_track_choices(self, choices):
+        self.track_choices = {label: number for number, label in choices}
+        self.track_choice.set("Select a data track...")
+        self.track_combo.configure(values=tuple(self.track_choices), state="readonly")
+        self.track_panel.pack(fill="x", pady=(0, 10), before=self.progress)
+        self.root.minsize(600, 465)
+        self.status.set("Several data tracks found")
+        self.detail.set("Choose a data track above to continue. No output has been created.")
+        self.progress["value"] = 0
+        self.cancel_button.configure(state="normal")
+        self.track_combo.focus_set()
+
+    def continue_with_track(self, _event):
+        if self.result_kind == "choose_track":
+            self.start()
 
     def accept_drop(self, paths, auto=False):
         if self.busy:
@@ -125,6 +164,11 @@ class App:
         if not self.image.get() or not self.destination.get():
             self.status.set("Choose an image and output folder first.")
             return
+        track_number = self.track_choices.get(self.track_choice.get())
+        if self.track_choices and track_number is None:
+            self.status.set("Choose a data track first.")
+            self.track_combo.focus_set()
+            return
         self.busy = True
         self.result_kind = "running"
         self.last_progress = (0, 0)
@@ -132,15 +176,17 @@ class App:
         self.output = Path(self.destination.get()).absolute()
         for control in self.controls:
             control.configure(state="disabled")
+        self.track_combo.configure(state="disabled")
         self.extract_button.configure(state="disabled")
         self.folder_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.progress["value"] = 0
         self.status.set("Reading the disc...")
         self.detail.set("Your original image is opened read-only.")
-        threading.Thread(target=self.worker, args=(Path(self.image.get()), self.output), daemon=True).start()
+        threading.Thread(target=self.worker,
+                         args=(Path(self.image.get()), self.output, track_number), daemon=True).start()
 
-    def worker(self, input_path, output_path):
+    def worker(self, input_path, output_path, track_number=None):
         try:
             if input_path.suffix.lower() != ".cue":
                 matches = [p for p in input_path.parent.iterdir()
@@ -149,7 +195,7 @@ class App:
                     input_path = matches[0]
             if self.cancelled.is_set():
                 raise ExtractionCancelled()
-            with Disc(input_path) as disc:
+            with Disc(input_path, track_number=track_number) as disc:
                 last = 0
                 def update(count, size, summary, name):
                     nonlocal last
@@ -167,6 +213,11 @@ class App:
                 self.events.put(("done", (f"Extracted {result['completed_files']:,} files ({result['completed_bytes'] / 1048576:.1f} MiB)", note)))
         except ExtractionCancelled:
             self.events.put(("cancelled", ("Extraction cancelled", "Partial files remain. Choose a new output folder to try again.")))
+        except TrackSelectionError as exc:
+            if self.cancelled.is_set():
+                self.events.put(("cancelled", ("Extraction cancelled", "No output has been created.")))
+            else:
+                self.events.put(("choose_track", exc.choices))
         except AmbiguousImageError as exc:
             self.events.put(("error", ("Several data volumes were found", str(exc))))
         except Exception as exc:
@@ -185,17 +236,26 @@ class App:
                 latest = None
                 self.busy = False
                 self.result_kind = kind
-                self.status.set(value[0])
-                self.detail.set(value[1])
-                self.progress["value"] = 100 if kind == "done" else self.progress["value"]
                 for control in self.controls:
                     control.configure(state="normal")
+                self.track_combo.configure(state="readonly")
                 self.extract_button.configure(state="normal")
                 self.cancel_button.configure(state="disabled")
                 self.folder_button.configure(state="normal" if kind == "done" else "disabled")
                 if self.closing:
                     self.destroy()
                     return
+                if kind == "choose_track":
+                    if self.cancelled.is_set():
+                        self.result_kind = "cancelled"
+                        self.status.set("Extraction cancelled")
+                        self.detail.set("No output has been created.")
+                    else:
+                        self.show_track_choices(value)
+                else:
+                    self.status.set(value[0])
+                    self.detail.set(value[1])
+                    self.progress["value"] = 100 if kind == "done" else self.progress["value"]
         if latest:
             percent, count, size, total = latest
             self.last_progress = (count, size)
@@ -205,7 +265,12 @@ class App:
         self.root.after(100, self.drain)
 
     def cancel(self):
-        if self.busy:
+        if not self.busy and self.result_kind == "choose_track":
+            self.clear_track_choices()
+            self.result_kind = "cancelled"
+            self.status.set("Track selection cancelled")
+            self.detail.set("No output has been created.")
+        elif self.busy:
             self.cancelled.set()
             self.status.set("Cancelling...")
             self.cancel_button.configure(state="disabled")
