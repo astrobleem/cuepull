@@ -2,13 +2,17 @@ import hashlib
 import io
 import json
 import os
+import queue
 import stat
+import subprocess
 import sys
 import time
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
 # Ready source bundles include an independent, replaceable parser copy.
 bundled_parser = Path(__file__).resolve().parents[1] / "dependencies"
@@ -17,7 +21,7 @@ if bundled_parser.is_dir():
 
 import pycdlib
 from cuepull.core import (AmbiguousImageError, CuePullError, Disc, NameAllocator,
-    SectorStream, SYNC, Track, descriptor, extract, frames, normalized_name,
+    SectorStream, SYNC, Track, TrackSelectionError, descriptor, extract, frames, normalized_name,
     parse_cue, safe_output, verify)
 from cuepull.core import is_link
 
@@ -80,6 +84,22 @@ class Fixture(unittest.TestCase):
         m, remainder = divmod(prefix, 75 * 60)
         s, f = divmod(remainder, 75)
         cue.write_text(f'FILE "DISC.BIN" BINARY\n TRACK 01 {mode}\n INDEX 01 {m:02}:{s:02}:{f:02}\n')
+        return path, cue
+
+    def same_bin_tracks(self, tracks, stem="disc"):
+        path = self.root / (stem + ".bin")
+        cue = path.with_suffix(".cue")
+        lines = [f'FILE "{path.name}" BINARY']
+        data = bytearray()
+        for number, mode, payload in tracks:
+            m, rem = divmod(len(data) // 2352, 75 * 60)
+            s, f = divmod(rem, 75)
+            lines.extend((f"TRACK {number:02} {mode}",
+                          f"INDEX 01 {m:02}:{s:02}:{f:02}"))
+            data.extend(b"\0" * 3 * 2352 if mode == "AUDIO"
+                        else wrap(make_iso(payload), mode))
+        path.write_bytes(data)
+        cue.write_text("\n".join(lines) + "\n")
         return path, cue
 
 
@@ -366,7 +386,159 @@ class RecoveryTests(Fixture):
                 Disc(image, **kwargs)
 
 
+class TrackSelectionTests(Fixture):
+    def cli(self, *args):
+        source = Path(__file__).resolve().parents[1]
+        return subprocess.run([sys.executable, str(source / "run.py"), *map(str, args)],
+                              cwd=source, capture_output=True, text=True, timeout=20)
+
+    def test_single_data_track_with_audio_is_selected_automatically(self):
+        image, cue = self.same_bin_tracks([(1, "AUDIO", b""),
+                                           (3, "MODE1/2352", b"only data"),
+                                           (4, "AUDIO", b"")])
+        before = image.read_bytes(), cue.read_bytes()
+        dest = self.root / "one"
+        result = self.cli("extract", cue, dest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((dest / "HELLO.TXT").read_bytes(), b"only data")
+        metadata = json.loads((dest / "cuepull-manifest.json").read_text())["disc"]
+        self.assertEqual(metadata["selected_track"], 3)
+        self.assertEqual(metadata["skipped_audio_tracks"], [1, 4])
+        self.assertEqual(before, (image.read_bytes(), cue.read_bytes()))
+
+    def test_multi_data_explicit_cli_selection_and_verify(self):
+        image, cue = self.same_bin_tracks([(1, "MODE1/2352", b"first data"),
+                                           (2, "AUDIO", b""),
+                                           (4, "MODE2/2352", b"second data")])
+        before = image.read_bytes(), cue.read_bytes()
+        dest = self.root / "out"
+        with self.assertRaises(TrackSelectionError) as raised:
+            Disc(cue)
+        self.assertEqual([number for number, label in raised.exception.choices], [1, 4])
+        self.assertIn("MODE2/2352", raised.exception.choices[1][1])
+        result = self.cli("extract", cue, dest)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Several data tracks found", result.stderr)
+        self.assertIn("Track 01 - MODE1/2352", result.stderr)
+        self.assertIn("Track 04 - MODE2/2352", result.stderr)
+        self.assertIn("--track NUMBER", result.stderr)
+        self.assertFalse(dest.exists())
+        for invalid in (2, 3):
+            result = self.cli("extract", cue, dest, "--track", invalid)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Available data tracks", result.stderr)
+            self.assertFalse(dest.exists())
+        for track, expected in ((1, b"first data"), (4, b"second data")):
+            target = self.root / f"track{track}"
+            result = self.cli("extract", cue, target, "--track", track)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((target / "HELLO.TXT").read_bytes(), expected)
+            metadata = json.loads((target / "cuepull-manifest.json").read_text())["disc"]
+            self.assertEqual(metadata["selected_track"], track)
+            result = self.cli("verify", cue, target, "--track", track)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(before, (image.read_bytes(), cue.read_bytes()))
+
+    def test_desktop_worker_pauses_for_sibling_cue_and_continues_selected_track(self):
+        # Exercise the actual worker and extraction without requiring a GUI display.
+        from cuepull.gui import App
+        image, cue = self.same_bin_tracks([(1, "MODE1/2352", b"first"),
+                                           (2, "AUDIO", b""),
+                                           (4, "MODE2/2352", b"second")])
+        before = image.read_bytes(), cue.read_bytes()
+        dest = self.root / "out"
+        worker = SimpleNamespace(events=queue.Queue(), cancelled=threading.Event(),
+                                 progress_hook=None)
+
+        def run(selected=None):
+            thread = threading.Thread(target=App.worker, args=(worker, image, dest, selected), daemon=True)
+            thread.start()
+            thread.join(timeout=8)
+            self.assertFalse(thread.is_alive())
+            events = []
+            while not worker.events.empty():
+                events.append(worker.events.get_nowait())
+            return events[-1]
+
+        kind, choices = run()
+        self.assertEqual(kind, "choose_track")
+        self.assertEqual([number for number, label in choices], [1, 4])
+        self.assertFalse(dest.exists())
+        worker.cancelled.set()
+        self.assertEqual(run(4)[0], "cancelled")
+        self.assertFalse(dest.exists())
+        worker.cancelled.clear()
+        self.assertEqual(run(4)[0], "done")
+        self.assertEqual((dest / "HELLO.TXT").read_bytes(), b"second")
+        self.assertEqual(before, (image.read_bytes(), cue.read_bytes()))
+
+    def test_audio_only_has_an_actionable_error_without_output(self):
+        image, cue = self.same_bin_tracks([(1, "AUDIO", b"")])
+        before = image.read_bytes(), cue.read_bytes()
+        dest = self.root / "out"
+        result = self.cli("extract", cue, dest)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only audio tracks", result.stderr)
+        self.assertNotIn("--track", result.stderr)
+        self.assertFalse(dest.exists())
+        self.assertEqual(before, (image.read_bytes(), cue.read_bytes()))
+
+
 class GuiTests(Fixture):
+    def test_data_track_picker_on_auto_drop_select_and_cancel(self):
+        try:
+            import tkinter as tk
+            window = tk.Tk()
+            window.withdraw()
+        except Exception as exc:
+            self.skipTest(f"Tk/display unavailable: {exc}")
+        from cuepull.gui import App
+        image, cue = self.same_bin_tracks([(1, "MODE1/2352", b"first"),
+                                           (2, "AUDIO", b""),
+                                           (4, "MODE2/2352", b"second")])
+        before = image.read_bytes(), cue.read_bytes()
+        app = App(window, dropped=[image])
+
+        def wait_kind(kind):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                window.update()
+                if app.result_kind == kind:
+                    return
+                time.sleep(0.01)
+            self.fail(f"GUI did not reach {kind}: {app.status.get()} / {app.detail.get()}")
+
+        try:
+            dest = self.root / "disc"
+            wait_kind("choose_track")
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(app.track_choices.values()), [1, 4])
+            self.assertEqual(app.track_combo.current(), -1)
+            app.extract_button.invoke()
+            self.assertFalse(app.busy)
+            self.assertFalse(dest.exists())
+            app.cancel_button.invoke()
+            self.assertEqual(app.result_kind, "cancelled")
+            self.assertFalse(dest.exists())
+            app.extract_button.invoke()
+            wait_kind("choose_track")
+            app.track_combo.current(1)
+            app.track_combo.event_generate("<<ComboboxSelected>>")
+            wait_kind("done")
+            self.assertEqual((dest / "HELLO.TXT").read_bytes(), b"second")
+            metadata = json.loads((dest / "cuepull-manifest.json").read_text())["disc"]
+            self.assertEqual(metadata["selected_track"], 4)
+            # Selecting a new input cannot reuse the old track choice.
+            _, other = self.same_bin_tracks([(1, "MODE1/2352", b"new disc")], stem="other")
+            app.accept_drop([other], auto=True)
+            wait_kind("done")
+            self.assertFalse(app.track_choices)
+            self.assertEqual((self.root / "other" / "HELLO.TXT").read_bytes(), b"new disc")
+            self.assertEqual(before, (image.read_bytes(), cue.read_bytes()))
+        finally:
+            app.destroy()
+
+
     def test_simple_gui_picker_extract_flow(self):
         try:
             import tkinter as tk

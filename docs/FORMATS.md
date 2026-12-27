@@ -100,7 +100,9 @@ virtual PREGAP/POSTGAP are distinguished. A following INDEX 00 marks the end of
 the preceding track. A PREGAP adds no bytes to the source and does not change
 INDEX offsets. Multiple same-width tracks can share a file. Separate local
 files with different widths are supported through an explicit image whitelist.
-More than one data track requires `--track NUMBER`.
+One data track is selected automatically. For several, choose a track in the
+desktop app or pass `--track NUMBER` on the CLI. The choice lists the CUE track
+numbers, modes, and lengths. No output is created before a track is chosen.
 
 ```sh
 python run.py extract disc.cue output --track 1 --image data.bin --image audio.bin
