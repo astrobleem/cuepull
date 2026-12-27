@@ -123,7 +123,7 @@ def run(report_folder):
     """No external Python/modules are used when called inside the frozen EXE."""
     report_folder = report_folder.absolute()
     report_folder.mkdir(parents=True, exist_ok=True)
-    report = {"status": "running", "version": "0.2.0", "frozen": bool(getattr(sys, "frozen", False)), "checks": []}
+    report = {"status": "running", "version": "0.2.1", "frozen": bool(getattr(sys, "frozen", False)), "checks": []}
     report_file = report_folder / "smoke-report.json"
     app = None
     try:

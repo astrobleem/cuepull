@@ -1,6 +1,6 @@
 # CuePull - free BIN/CUE extractor for Windows
 
-**[Download CuePull for Windows](https://github.com/astrobleem/cuepull/releases/download/v0.2.0/CuePull-0.2.0-windows-x64.zip)**
+**[Download CuePull for Windows](https://github.com/astrobleem/cuepull/releases/download/v0.2.1/CuePull-0.2.1-windows-x64.zip)**
 | [Source and other platforms](#source-and-other-platforms)
 | [Tests](https://github.com/astrobleem/cuepull/actions)
 
@@ -10,7 +10,7 @@ Python installation. Your original image is opened read-only.
 
 ## how to extract bin/cue
 
-1. Download **CuePull-0.2.0-windows-x64.zip** from the release page.
+1. Download **CuePull-0.2.1-windows-x64.zip** from the release page.
 2. Unzip it and keep the whole **CuePull** folder together.
 3. Drag your **BIN or CUE onto CuePull.exe** in Explorer.
 
