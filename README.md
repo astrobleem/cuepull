@@ -1,6 +1,6 @@
 # CuePull - free BIN/CUE extractor for Windows
 
-**[Download CuePull for Windows](https://github.com/astrobleem/cuepull/releases/download/v0.2.1/CuePull-0.2.1-windows-x64.zip)**
+**[Download CuePull for Windows](https://github.com/astrobleem/cuepull/releases/download/v0.2.2/CuePull-0.2.2-windows-x64.zip)**
 | [Source and other platforms](#source-and-other-platforms)
 | [Tests](https://github.com/astrobleem/cuepull/actions)
 
@@ -10,7 +10,7 @@ Python installation. Your original image is opened read-only.
 
 ## how to extract bin/cue
 
-1. Download **CuePull-0.2.1-windows-x64.zip** from the release page.
+1. Download **CuePull-0.2.2-windows-x64.zip** from the release page.
 2. Unzip it and keep the whole **CuePull** folder together.
 3. Drag your **BIN or CUE onto CuePull.exe** in Explorer.
 
@@ -68,9 +68,13 @@ The result stays visible, with an Open folder button:
 
 Drop the BIN onto `CuePull.exe`. No replacement cue sheet is needed for a
 single confidently identifiable ISO 9660/Joliet volume in a supported sector
-layout. CuePull checks sector headers, descriptors, bounds, and directory
-structure. Unknown/audio-only images fail clearly; several valid volumes
-require an explicit choice through the CLI. Missing CUE recovery cannot
+layout. CuePull validates every raw sector of the inferred volume, descriptors
+(including identical redundant primary descriptors), bounds and directory
+structure. Bytes outside the declared ISO are reported rather than extracted.
+Unknown/audio-only images fail clearly; several valid volumes require an
+explicit choice through the CLI. Recovery scans the first 64 MiB and any
+unexamined trailing region up to that bound; use `--scan-mib` to increase the
+limit or `--layout` and `--start-sector` to select an explicit volume. Missing CUE recovery cannot
 reconstruct original audio boundaries, pregaps, or session information.
 
 ## FAQ

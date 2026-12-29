@@ -26,7 +26,7 @@ from cuepull.core import (AmbiguousImageError, CuePullError, Disc, NameAllocator
 from cuepull.core import is_link
 
 
-def make_iso(payload=b"Hello CD image!\n", joliet=False, symlink=False):
+def make_iso(payload=b"Hello CD image!\n", joliet=False, symlink=False, duplicate_pvd=False):
     iso = pycdlib.PyCdlib()
     options = {"interchange_level": 3, "vol_ident": "SYNTHETIC"}
     if joliet:
@@ -34,6 +34,8 @@ def make_iso(payload=b"Hello CD image!\n", joliet=False, symlink=False):
     if symlink:
         options["rock_ridge"] = "1.09"
     iso.new(**options)
+    if duplicate_pvd:
+        iso.duplicate_pvd()
     kwargs = {"iso_path": "/HELLO.TXT;1"}
     if joliet:
         kwargs["joliet_path"] = "/Hello.txt"
@@ -321,6 +323,45 @@ class FilesystemTests(Fixture):
             with self.subTest(location=location), self.assertRaises(CuePullError):
                 Disc(cue)
 
+    def test_prior_v1_manifest_remains_verifiable(self):
+        image, cue = self.image(make_iso())
+        out = self.root / "legacy"
+        with Disc(cue) as disc:
+            extract(disc, out)
+            path = out / "cuepull-manifest.json"
+            result = json.loads(path.read_text(encoding="utf-8"))
+            for field in ("primary_descriptor_count", "unclassified_leading_bytes",
+                          "unclassified_trailing_bytes", "unclassified_trailing_sectors",
+                          "validated_raw_sectors", "raw_msf_contiguous"):
+                del result["disc"][field]
+            path.write_text(json.dumps(result), encoding="utf-8")
+            self.assertEqual(verify(disc, out)["verified_files"], 1)
+            del result["disc"]["volume_blocks"]
+            path.write_text(json.dumps(result), encoding="utf-8")
+            with self.assertRaises(CuePullError):
+                verify(disc, out)
+
+    def test_empty_file_with_unused_extent_never_reads_source(self):
+        data = bytearray(make_iso(payload=b""))
+        root = int.from_bytes(data[16 * 2048 + 158:16 * 2048 + 162], "little")
+        at = root * 2048
+        at += data[at]  # dot
+        at += data[at]  # dotdot
+        self.assertEqual(int.from_bytes(data[at+10:at+14], "little"), 0)
+        huge = 0x69696969
+        data[at+2:at+10] = huge.to_bytes(4, "little") + huge.to_bytes(4, "big")
+        image, cue = self.image(data, "MODE1/2048")
+        cue.unlink()
+        out = self.root / "empty"
+        with Disc(image) as disc:
+            with mock.patch.object(type(disc.iso), "open_file_from_iso", side_effect=AssertionError("empty file read")):
+                result = extract(disc, out)
+            self.assertEqual(result["completed_files"], 1)
+            self.assertEqual(result["completed_bytes"], 0)
+            self.assertEqual((out / "HELLO.TXT").read_bytes(), b"")
+            with mock.patch.object(disc.stream, "seek", side_effect=AssertionError("empty file seek")):
+                verify(disc, out)
+
     def test_out_of_volume_extent(self):
         data = bytearray(make_iso())
         root = int.from_bytes(data[16 * 2048 + 158:16 * 2048 + 162], "little")
@@ -346,6 +387,79 @@ class RecoveryTests(Fixture):
                     self.assertEqual(disc.track.mode, mode)
                     self.assertTrue(disc.inferred)
                     self.assertEqual(disc.summary()["file_count"], 1)
+
+    def test_redundant_primary_with_extraneous_raw_tail(self):
+        payload = b"Redundant descriptor, raw padding"
+        data = make_iso(payload, joliet=True, duplicate_pvd=True)
+        self.assertEqual(data[16*2048:17*2048], data[17*2048:18*2048])
+        pad = bytearray(wrap(b"\0" * 4 * 2048, "MODE1/2352"))
+        pad[3*2352+15] = 0xe1  # non-volume anomalous final sector
+        pad[3*2352+16] = 0x5a
+        image, cue = self.image(data)
+        cue.unlink()
+        image.write_bytes(image.read_bytes() + pad)
+        with Disc(image) as disc:
+            summary = disc.summary()
+            self.assertEqual(summary["primary_descriptor_count"], 2)
+            self.assertEqual(summary["validated_raw_sectors"], len(data)//2048)
+            self.assertEqual(summary["unclassified_trailing_bytes"], len(pad))
+            self.assertEqual(disc.track.start, 0)
+            self.assertEqual(disc.track.mode, "MODE1/2352")
+            out = self.root / "recovered"
+            extract(disc, out)
+            self.assertEqual((out / "Hello.txt").read_bytes(), payload)
+            verify(disc, out)
+
+    def test_conflicting_primary_descriptors_rejected(self):
+        data = bytearray(make_iso(duplicate_pvd=True))
+        data[17*2048+40] ^= 1
+        image, cue = self.image(data, "MODE1/2048")
+        cue.unlink()
+        with self.assertRaisesRegex(CuePullError, "Conflicting primary"):
+            with SectorStream(Track(1,"MODE1/2048",image,{1:0},end=len(data)//2048)) as stream:
+                descriptor(stream)
+        with self.assertRaises(CuePullError):
+            Disc(image, layout="MODE1/2048", start_sector=0)
+        with self.assertRaises(CuePullError):
+            Disc(image)
+
+    def test_redundant_primary_without_terminator_rejected(self):
+        data = bytearray(make_iso(duplicate_pvd=True))
+        self.assertEqual(data[18*2048], 255)
+        data[18*2048] = 1
+        image, cue = self.image(data, "MODE1/2048")
+        cue.unlink()
+        with self.assertRaises(CuePullError):
+            Disc(image)
+
+    def test_interior_unused_corrupt_raw_sector_rejected(self):
+        image, cue = self.image(make_iso())
+        cue.unlink()
+        raw = bytearray(image.read_bytes())
+        raw[9*2352+15] = 0xe1
+        image.write_bytes(raw)
+        with self.assertRaises(CuePullError):
+            Disc(image)
+
+    def test_unexamined_tail_second_volume_is_ambiguous(self):
+        data = make_iso(b"A" * 1300000)
+        self.assertGreater(len(data), 1048576)
+        image, cue = self.image(data + make_iso(b"Second"), "MODE1/2048")
+        cue.unlink()
+        with self.assertRaises(AmbiguousImageError) as exc:
+            Disc(image, scan_mib=1)
+        self.assertEqual(len(exc.exception.candidates), 2)
+        with Disc(image,layout="MODE1/2048",start_sector=len(data)//2048,scan_mib=1) as disc:
+            self.assertEqual(disc.track.start, len(data)//2048)
+
+    def test_unbounded_trailing_data_requires_recovery_override(self):
+        data=make_iso()
+        image, cue = self.image(data + b"\0"*3*1048576, "MODE1/2048")
+        cue.unlink()
+        with self.assertRaisesRegex(CuePullError, "Unclassified trailing data"):
+            Disc(image, scan_mib=1)
+        with Disc(image,layout="MODE1/2048",start_sector=0,scan_mib=1) as disc:
+            self.assertEqual(disc.summary()["unclassified_trailing_bytes"],3*1048576)
 
     def test_ambiguous_volumes_require_override(self):
         data = make_iso()

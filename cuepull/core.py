@@ -67,6 +67,8 @@ class Track:
     pregap: int = 0
     postgap: int = 0
     end: int = 0
+    validated_raw_sectors: int | None = None
+    raw_msf_contiguous: bool | None = None
 
     @property
     def sector_size(self) -> int:
@@ -299,6 +301,40 @@ class SectorStream(io.RawIOBase):
             raise CuePullError(f"MODE2 Form 2 is not a filesystem sector (frame {frame})")
         return sector[offset + 8:offset + 2056]
 
+    def validate_raw_layout(self):
+        """Validate every physical sector in this bounded inferred ISO span.
+
+        Raw address continuity is diagnostic only; file offsets, not header
+        timecodes, locate ISO sectors. Do not read the unclassified tail.
+        """
+        if self.track.mode == "MODE1/2048":
+            return
+        self._checkClosed()
+        width = self.track.sector_size
+        self._file.seek(self.track.start * width)
+        previous = None
+        continuous = True
+        for first in range(0, self.track.sectors, 256):
+            n = min(256, self.track.sectors - first)
+            raw = self._file.read(n * width)
+            if len(raw) != n * width:
+                raise CuePullError(f"Truncated sector at image frame {self.track.start + first}")
+            for i in range(n):
+                sector = raw[i * width:(i + 1) * width]
+                self._payload(sector, self.track.start + first + i)
+                if width == 2352:
+                    address = sector[12:15]
+                    if any(value >> 4 > 9 or value & 15 > 9 for value in address):
+                        continuous = False
+                    else:
+                        minute, second, frame = ((v >> 4) * 10 + (v & 15) for v in address)
+                        current = (minute * 60 + second) * 75 + frame
+                        if second >= 60 or frame >= 75 or (previous is not None and current != previous + 1):
+                            continuous = False
+                        previous = current
+        self.track.validated_raw_sectors = self.track.sectors
+        self.track.raw_msf_contiguous = continuous if width == 2352 else None
+
     def close(self):
         if not self.closed:
             self._file.close()
@@ -323,9 +359,12 @@ def descriptor(stream: SectorStream) -> dict:
             raise CuePullError("No supported ISO 9660 descriptor set at track LBA 16")
         types.append(block[0])
         if block[0] == 1:
-            if primary is not None:
-                raise CuePullError("Multiple primary volumes are unsupported")
-            primary = block
+            if primary is None:
+                primary = block
+            elif block != primary:
+                raise CuePullError("Conflicting primary volume descriptors are unsupported")
+            # ISO 9660 permits redundant copies of the same PVD. Identical
+            # copies describe a single volume, not separate data tracks.
         if block[0] == 255:
             break
     else:
@@ -345,7 +384,8 @@ def descriptor(stream: SectorStream) -> dict:
     return {"filesystem": "ISO 9660", "volume_id": primary[40:72].decode(
         "ascii", "replace").rstrip(), "volume_blocks": blocks,
         "logical_block_bytes": block_size, "volume_bytes": blocks * 2048,
-        "descriptor_types": types, "root_extent": root_extent,
+        "descriptor_types": types, "primary_descriptor_count": types.count(1),
+        "root_extent": root_extent,
         "root_bytes": root_bytes}
 
 
@@ -514,7 +554,12 @@ class Disc:
                     raise CuePullError(f"Interleaved, extended-attribute, or multi-extent entry: {name}")
                 extent = rec.extent_location()
                 size = rec.data_length
-                if extent < 0 or size < 0 or extent * 2048 + size > self.info["volume_bytes"]:
+                # Some mastering tools leave arbitrary extent placeholders on
+                # empty files. Such a regular file occupies no source bytes.
+                # Directories and nonempty files still require in-volume bounds.
+                empty = rec.is_file() and not rec.is_dir() and size == 0
+                if extent < 0 or size < 0 or (
+                        not empty and extent * 2048 + size > self.info["volume_bytes"]):
                     raise CuePullError(f"Entry extends outside volume: {name}")
                 out_name = allocator.allocate(normalized_name(name, self.namespace == "iso"))
                 child_source = source.rstrip("/") + "/" + name
@@ -541,6 +586,14 @@ class Disc:
                 "skipped_audio_tracks": [t.number for t in self.tracks if t.mode == "AUDIO"],
                 "unclassified_bytes_outside_volume": (self.cue.stat().st_size -
                     self.track.sectors * self.track.sector_size) if self.inferred else None,
+                "unclassified_leading_bytes": (self.track.start * self.track.sector_size
+                    if self.inferred else None),
+                "unclassified_trailing_bytes": (self.cue.stat().st_size -
+                    self.track.end * self.track.sector_size) if self.inferred else None,
+                "unclassified_trailing_sectors": ((self.cue.stat().st_size - self.track.end * self.track.sector_size)
+                    // self.track.sector_size) if self.inferred else None,
+                "validated_raw_sectors": self.track.validated_raw_sectors if self.inferred else None,
+                "raw_msf_contiguous": self.track.raw_msf_contiguous if self.inferred else None,
                 "limitations": ["Audio is not extracted", "No multi-session address rebasing",
                                 "No raw sector EDC/ECC validation", "Rock Ridge alternate names and UDF trees are not extracted"] +
                                (["Missing CUE: volume span inferred; original track numbers, audio boundaries and pregaps are unknown"] if self.inferred else [])}
@@ -563,8 +616,9 @@ class Disc:
 def recover_tracks(image: Path, layout=None, start_sector=None, scan_mib=64) -> list[Track]:
     """Find corroborated ISO volumes without claiming to recover a lost TOC.
 
-    Scan at most scan_mib MiB for descriptor signatures, then corroborate
-    layout, descriptor terminator, volume/root bounds and PyCdlib's tree.
+    Scan at most scan_mib MiB initially, corroborate layout, descriptors,
+    volume/root bounds, PyCdlib's tree and every inferred raw sector. Search
+    any unexamined trailing region for a second volume, using the same bound.
     Only sector-aligned volume starts are supported. Explicit overrides still
     require a valid volume and tree; they do not disable validation.
     """
@@ -578,54 +632,84 @@ def recover_tracks(image: Path, layout=None, start_sector=None, scan_mib=64) -> 
         raise CuePullError("Unsupported recovery layout")
     if start_sector is not None and (start_sector < 0 or layout is None):
         raise CuePullError("--start-sector requires --layout and a nonnegative value")
+    size = image.stat().st_size
+    scan_bytes = scan_mib * 1024 * 1024
+    limit = min(size, scan_bytes)
     proposals = set()
-    if layout is not None:
-        proposals.add((layout, start_sector or 0))
-    else:
-        limit = min(image.stat().st_size, scan_mib * 1024 * 1024)
-        signature = b"\x01CD001\x01"
-        payload_offsets = {"MODE1/2048": 0, "MODE1/2352": 16,
-                           "MODE2/2352": 24, "MODE2/2336": 8}
+    signature = b"\x01CD001\x01"
+    payload_offsets = {"MODE1/2048": 0, "MODE1/2352": 16,
+                       "MODE2/2352": 24, "MODE2/2336": 8}
+
+    def scan(begin, end, minimum_start=0):
         with image.open("rb") as fp:
-            position = 0
+            fp.seek(begin)
+            position = begin
             tail = b""
-            while position < limit:
-                block = fp.read(min(CHUNK, limit - position))
+            while position < end:
+                count = min(CHUNK, end - position)
+                block = fp.read(count)
+                if len(block) != count:
+                    raise CuePullError("Image changed while scanning for data volumes")
                 joined = tail + block
                 at = joined.find(signature)
                 while at >= 0:
                     absolute = position - len(tail) + at
                     for mode, payload in payload_offsets.items():
                         start_bytes = absolute - (16 * MODES[mode] + payload)
-                        if start_bytes >= 0 and start_bytes % MODES[mode] == 0:
+                        if start_bytes >= minimum_start and start_bytes % MODES[mode] == 0:
                             proposals.add((mode, start_bytes // MODES[mode]))
                     if len(proposals) > 128:
                         raise CuePullError("Too many descriptor candidates; use an explicit --layout/start-sector")
                     at = joined.find(signature, at + 1)
                 position += len(block)
                 tail = joined[-6:]
+
+    if layout is not None:
+        proposals.add((layout, start_sector or 0))
+    else:
+        scan(0, limit)
     valid = []
-    for mode, start in sorted(proposals):
-        track = Track(1, mode, image, {1: start}, end=image.stat().st_size // MODES[mode])
-        if track.sectors < 18:
-            continue
-        try:
-            with SectorStream(track) as stream:
-                info = descriptor(stream)
-                for lba in (0, 1, 15, info["root_extent"]):
-                    stream.seek(lba * 2048)
-                    if len(stream.read(2048)) != 2048:
-                        raise CuePullError("Incomplete volume sample")
-            track.end = start + info["volume_blocks"]
-            with Disc(image, _tracks=[track], namespace="iso") as candidate:
-                # Ensure the root actually parsed, including its mandatory dot entries.
-                root = candidate.iso.get_record(iso_path="/")
-                if not root.children or not any(r.is_dot() for r in root.children):
-                    raise CuePullError("Invalid root directory")
-                valid.append((track, info))
-        except (CuePullError, pycdlib.pycdlibexception.PyCdlibException,
-                ValueError, IndexError, UnicodeError, struct.error):
-            continue
+    evaluated = set()
+
+    def evaluate_proposals():
+        for mode, start in sorted(proposals - evaluated):
+            evaluated.add((mode, start))
+            track = Track(1, mode, image, {1: start}, end=size // MODES[mode])
+            if track.sectors < 18:
+                continue
+            try:
+                with SectorStream(track) as stream:
+                    info = descriptor(stream)
+                    for lba in (0, 1, 15, info["root_extent"]):
+                        stream.seek(lba * 2048)
+                        if len(stream.read(2048)) != 2048:
+                            raise CuePullError("Incomplete volume sample")
+                track.end = start + info["volume_blocks"]
+                with Disc(image, _tracks=[track], namespace="iso") as candidate:
+                    # Ensure the root actually parsed, including its mandatory dot entries.
+                    root = candidate.iso.get_record(iso_path="/")
+                    if not root.children or not any(r.is_dot() for r in root.children):
+                        raise CuePullError("Invalid root directory")
+                    candidate.stream.validate_raw_layout()
+                    valid.append((track, info))
+            except (CuePullError, pycdlib.pycdlibexception.PyCdlibException,
+                    ValueError, IndexError, UnicodeError, struct.error):
+                continue
+
+    evaluate_proposals()
+    if layout is None and len(valid) == 1:
+        # A second volume may start after an ISO larger than the initial scan.
+        # Search the as-yet unexamined suffix outside the recognized ISO; do
+        # not silently choose the first volume if that suffix exceeds our bound.
+        track = valid[0][0]
+        volume_end = track.end * track.sector_size
+        unscanned = max(volume_end, limit)
+        if size - unscanned > scan_bytes:
+            raise CuePullError("Unclassified trailing data exceeds the recovery scan limit. "
+                               "Increase --scan-mib or use an explicit --layout/start-sector.")
+        if unscanned < size:
+            scan(max(volume_end, unscanned - 6), size, volume_end)
+            evaluate_proposals()
     if not valid:
         raise CuePullError(f"No supported ISO volume found in the first {scan_mib} MiB. "
                            "Try --scan-mib, or --layout and --start-sector; audio-only and unknown files cannot be extracted.")
@@ -702,19 +786,22 @@ def extract(disc: Disc, destination: Path, progress: Callable | None = None,
         path = safe_output(destination, entry.output)
         digest = hashlib.sha256()
         written = 0
-        with path.open("xb") as output, disc.iso.open_file_from_iso(
-                **disc.path_arg(entry.source)) as source:
-            while written < entry.size:
-                check_cancelled()
-                data = source.read(min(CHUNK, entry.size - written))
-                if not data:
-                    raise CuePullError(f"Short file read: {entry.source}")
-                output.write(data)
-                digest.update(data)
-                written += len(data)
-                completed_bytes += len(data)
-                if progress:
-                    progress(completed_files, completed_bytes, summary, entry.source)
+        with path.open("xb") as output:
+            # A zero-length file is created empty; never open an unallocated
+            # or out-of-range placeholder extent in the source image.
+            if entry.size:
+                with disc.iso.open_file_from_iso(**disc.path_arg(entry.source)) as source:
+                    while written < entry.size:
+                        check_cancelled()
+                        data = source.read(min(CHUNK, entry.size - written))
+                        if not data:
+                            raise CuePullError(f"Short file read: {entry.source}")
+                        output.write(data)
+                        digest.update(data)
+                        written += len(data)
+                        completed_bytes += len(data)
+                        if progress:
+                            progress(completed_files, completed_bytes, summary, entry.source)
         if path.stat().st_size != entry.size:
             raise CuePullError(f"Length mismatch: {entry.source}")
         completed_files += 1
@@ -748,17 +835,27 @@ def verify(disc: Disc, destination: Path, progress: Callable | None = None) -> d
     expected_files = [e for e in disc.entries if not e.directory]
     expected_map = [e.summary() for e in expected_files]
     actual_map = [{k: item.get(k) for k in expected_map[0]} for item in manifest["files"]] if expected_map else []
-    if expected_map != actual_map or disc.summary() != manifest["disc"]:
-        # JSON object keys in indexes become strings; normalize for comparison.
-        if expected_map != actual_map or json.dumps(disc.summary(), sort_keys=True) != json.dumps(manifest["disc"], sort_keys=True):
-            raise CuePullError("Manifest does not match the selected image/tree")
+    expected_disc = disc.summary()
+    recorded_disc = manifest["disc"]
+    # Earlier v1 manifests lack these new diagnostics. Continue validating all
+    # original metadata and every file extent; when recorded, compare the new
+    # diagnostics as well. Do not accept any other missing disc fields.
+    for field in ("primary_descriptor_count", "unclassified_leading_bytes",
+                  "unclassified_trailing_bytes", "unclassified_trailing_sectors",
+                  "validated_raw_sectors", "raw_msf_contiguous"):
+        if field not in recorded_disc:
+            expected_disc.pop(field)
+    # JSON serializes numeric index-map keys as strings; normalize comparison.
+    if expected_map != actual_map or json.dumps(expected_disc, sort_keys=True) != json.dumps(recorded_disc, sort_keys=True):
+        raise CuePullError("Manifest does not match the selected image/tree")
     checked = 0
     total = 0
     for entry in expected_files:
         path = safe_output(destination, entry.output)
         if not path.is_file() or path.stat().st_size != entry.size:
             raise CuePullError(f"Output missing or wrong length: {path}")
-        offsets = sorted({0, max(0, entry.size // 2 - 1024), max(0, entry.size - 2048)})
+        offsets = (sorted({0, max(0, entry.size // 2 - 1024), max(0, entry.size - 2048)})
+                   if entry.size else ())
         with path.open("rb") as fp:
             for offset in offsets:
                 length = min(2048, entry.size - offset)

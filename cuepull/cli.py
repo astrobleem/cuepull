@@ -41,7 +41,7 @@ def parser():
         cmd.add_argument("--namespace", choices=("auto", "iso", "joliet"), default="auto")
         cmd.add_argument("--layout", choices=sorted(MODES.keys() - {"AUDIO"}), help="BIN recovery layout override")
         cmd.add_argument("--start-sector", type=int, help="BIN recovery start, in physical sectors")
-        cmd.add_argument("--scan-mib", type=int, default=64, help="BIN recovery scan limit (default 64 MiB)")
+        cmd.add_argument("--scan-mib", type=int, default=64, help="BIN recovery scan limit for initial and unexamined trailing regions (default 64 MiB)")
         if name in {"extract", "verify"}:
             cmd.add_argument("destination", type=Path, help="New output folder" if name == "extract" else "Existing extracted folder")
             cmd.add_argument("--quiet", action="store_true", help="Hide progress")
@@ -73,6 +73,11 @@ def main(argv=None):
                         print("Audio tracks skipped: " + ", ".join(map(str, summary["skipped_audio_tracks"])))
                     if disc.inferred:
                         print("Lost CUE recovery: original audio tracks/pregaps are unknown; only the ISO volume span is inferred.")
+                        if summary["unclassified_bytes_outside_volume"]:
+                            print(f"Unclassified bytes outside the ISO volume: "
+                                  f"{summary['unclassified_leading_bytes']:,} leading, "
+                                  f"{summary['unclassified_trailing_bytes']:,} trailing "
+                                  f"({summary['unclassified_trailing_sectors']:,} full sectors; not extracted).")
             elif args.command == "list":
                 if args.json:
                     print(json.dumps([e.summary() for e in disc.entries], ensure_ascii=False, indent=2))
@@ -82,6 +87,10 @@ def main(argv=None):
             elif args.command == "extract":
                 result = extract(disc, args.destination, None if args.quiet else Progress())
                 print(f"Extracted {result['completed_files']:,} files ({result['completed_bytes']:,} bytes) to {args.destination.absolute()}")
+                outside = result["disc"]["unclassified_bytes_outside_volume"]
+                if disc.inferred and outside:
+                    print(f"{outside:,} unclassified bytes outside the declared ISO volume were not extracted "
+                          f"({result['disc']['unclassified_trailing_sectors']:,} full trailing sectors).")
             elif args.command == "verify":
                 result = verify(disc, args.destination, None if args.quiet else Progress("Verifying"))
                 print(json.dumps(result, indent=2))

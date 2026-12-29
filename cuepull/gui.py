@@ -207,9 +207,13 @@ class App:
                     if self.progress_hook:
                         self.progress_hook(count, size, summary, self.cancelled)
                 result = extract(disc, output_path, update, self.cancelled.is_set)
-                skipped = disc.summary()["skipped_audio_tracks"]
+                summary = disc.summary()
+                skipped = summary["skipped_audio_tracks"]
                 note = (f"Audio tracks {', '.join(map(str, skipped))} skipped." if skipped
                         else "Recovered without a CUE. Audio boundaries are unknown." if disc.inferred else "Extraction complete.")
+                if disc.inferred and summary["unclassified_bytes_outside_volume"]:
+                    note += (f" {summary['unclassified_bytes_outside_volume']:,} unclassified bytes outside the declared ISO volume were not extracted "
+                             f"({summary['unclassified_trailing_sectors']:,} full trailing sectors).")
                 self.events.put(("done", (f"Extracted {result['completed_files']:,} files ({result['completed_bytes'] / 1048576:.1f} MiB)", note)))
         except ExtractionCancelled:
             self.events.put(("cancelled", ("Extraction cancelled", "Partial files remain. Choose a new output folder to try again.")))

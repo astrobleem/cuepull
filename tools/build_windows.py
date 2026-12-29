@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 
 def main():
@@ -82,7 +82,7 @@ def main():
             raise RuntimeError(f"{name} redistribution license was not found")
         shutil.copyfile(license_file, app / "licenses" / (name + "-license.terms.txt"))
     (app / "START-HERE.txt").write_text(
-        "CuePull 0.2.1 for Windows 10/11 x64\n\n"
+        "CuePull 0.2.2 for Windows 10/11 x64\n\n"
         "Drag a BIN or CUE onto CuePull.exe. Extraction starts immediately in\n"
         "a sibling folder named after your image. Existing folders get (2),\n"
         "(3), etc. Missing CUE is supported for identifiable ISO volumes.\n\n"
